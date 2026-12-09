@@ -327,39 +327,39 @@ TORCH_LIBRARY_FRAGMENT(tecoops, ops) {
   ops.def(
       "rwkv7_forward(Tensor input, Tensor initial, Tensor(c!) output, "
       "Tensor(d!) final, int steps, int heads) -> ()");
-  ops.impl("rwkv7_forward", torch::kPrivateUse1, &rwkv7_forward);
+  ops.impl("rwkv7_forward", c10::DispatchKey::PrivateUse1, &rwkv7_forward);
   ops.def(
       "rwkv7_decode(Tensor r, Tensor decay, Tensor k, Tensor v, Tensor kk, "
       "Tensor a, Tensor(g!) cache, Tensor(h!) output, int heads) -> ()");
-  ops.impl("rwkv7_decode", torch::kPrivateUse1, &rwkv7_decode);
+  ops.impl("rwkv7_decode", c10::DispatchKey::PrivateUse1, &rwkv7_decode);
   ops.def(
       "rwkv7_mix(Tensor current, Tensor(s) previous, Tensor weights, "
       "Tensor(d!) dest, int channels, Tensor(s!)? next_shift) -> ()");
-  ops.impl("rwkv7_mix", torch::kPrivateUse1, &rwkv7_mix);
+  ops.impl("rwkv7_mix", c10::DispatchKey::PrivateUse1, &rwkv7_mix);
   ops.def(
       "rwkv7_adjust_kv(Tensor k, Tensor v, Tensor a, Tensor ka, Tensor first, "
       "Tensor gate, Tensor(g!) out_k, Tensor(h!) out_v, int channels) -> ()");
-  ops.impl("rwkv7_adjust_kv", torch::kPrivateUse1, &rwkv7_adjust_kv);
+  ops.impl("rwkv7_adjust_kv", c10::DispatchKey::PrivateUse1, &rwkv7_adjust_kv);
   ops.def(
       "rwkv7_prepare_kv(Tensor k, Tensor v, Tensor a, Tensor ka, Tensor first, "
       "Tensor gate, Tensor kk_weight, Tensor(h!) out_k, Tensor(i!) out_v, "
       "Tensor(j!) out_kk, int heads) -> ()");
-  ops.impl("rwkv7_prepare_kv", torch::kPrivateUse1, &rwkv7_prepare_kv);
+  ops.impl("rwkv7_prepare_kv", c10::DispatchKey::PrivateUse1, &rwkv7_prepare_kv);
   ops.def(
       "rwkv7_time_mix_output(Tensor wkv, Tensor r, Tensor k, Tensor v, "
       "Tensor rk, Tensor gain, Tensor weight, Tensor bias, Tensor(i!) output, "
       "float eps, int heads) -> ()");
   ops.impl("rwkv7_time_mix_output",
-           torch::kPrivateUse1,
+           c10::DispatchKey::PrivateUse1,
            &rwkv7_time_mix_output);
   ops.def(
       "rwkv7_ffn_pointwise(Tensor input, Tensor(s)? old, Tensor? coeff, "
       "Tensor(d!) output, int channels, int mix, Tensor(s!)? next_shift) -> "
       "()");
-  ops.impl("rwkv7_ffn_pointwise", torch::kPrivateUse1, &rwkv7_ffn_pointwise);
+  ops.impl("rwkv7_ffn_pointwise", c10::DispatchKey::PrivateUse1, &rwkv7_ffn_pointwise);
   ops.def(
       "rwkv7_gate_outputs(Tensor w, Tensor a, Tensor v, Tensor w0, Tensor a0, "
       "Tensor v0, Tensor(g!) decay, Tensor(h!) alpha, Tensor(i!) gate, int "
       "channels) -> ()");
-  ops.impl("rwkv7_gate_outputs", torch::kPrivateUse1, &rwkv7_gate_outputs);
+  ops.impl("rwkv7_gate_outputs", c10::DispatchKey::PrivateUse1, &rwkv7_gate_outputs);
 }
