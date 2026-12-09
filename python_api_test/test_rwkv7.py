@@ -3,6 +3,9 @@
 import torch
 import tecoops
 
+# The SDAA half-precision kernels may flush subnormal results to zero.
+FP16_MIN_NORMAL = torch.finfo(torch.float16).tiny
+
 def test_rwkv7_decode_state_graph():
     device = "sdaa:0"
     heads = 8
@@ -101,7 +104,7 @@ def test_rwkv7_kv():
     tecoops.rwkv7_prepare_kv(*args, out_k, out_v, out_kk, heads)
     torch.testing.assert_close(out_k.cpu(), expected_k, rtol=0, atol=0)
     torch.testing.assert_close(out_v.cpu(), expected_v, rtol=0, atol=0)
-    torch.testing.assert_close(out_kk.cpu(), expected_kk, rtol=1e-3, atol=1e-5)
+    torch.testing.assert_close(out_kk.cpu(), expected_kk, rtol=1e-3, atol=FP16_MIN_NORMAL)
 
 
 def test_rwkv7_time_mix_output():
@@ -118,7 +121,7 @@ def test_rwkv7_time_mix_output():
     args = tuple(x.to("sdaa:0") for x in (y, r, k, v, rk, gain, weight, bias))
     out = torch.empty_like(args[0])
     tecoops.rwkv7_time_mix_output(*args, out, eps, heads)
-    torch.testing.assert_close(out.cpu(), expected, rtol=2e-3, atol=5e-5)
+    torch.testing.assert_close(out.cpu(), expected, rtol=2e-3, atol=FP16_MIN_NORMAL)
 
 
 def test_rwkv7_ffn_pointwise():
@@ -134,7 +137,7 @@ def test_rwkv7_ffn_pointwise():
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
     torch.testing.assert_close(prev_dev.cpu(), x, rtol=0, atol=0)
     tecoops.rwkv7_ffn_pointwise(x_dev, None, None, out, channels, 0, None)
-    torch.testing.assert_close(out.cpu(), x.relu().square(), rtol=0, atol=0)
+    torch.testing.assert_close(out.cpu(), x.relu().square(), rtol=0, atol=FP16_MIN_NORMAL)
 
 
 def test_rwkv7_gate_outputs():
