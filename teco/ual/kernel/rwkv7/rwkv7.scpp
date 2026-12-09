@@ -26,6 +26,7 @@
 
 
 #include <sdaa_runtime.h>
+#include <simd.h>
 #include <string.h>
 
 using namespace sdaa;
@@ -75,13 +76,85 @@ __global__ void wkv7_forward(const float* input, const float* initial,
     }
 }
 
+__global__ void wkv7_forward_simd_8heads(const float* input, const float* initial,
+                                        float* output, float* final, int steps) {
+    constexpr int heads = 8;
+    constexpr int rows = 16;
+    constexpr int tasks_per_head = width / rows;
+    alignas(64) float row_state[rows][width];
+    alignas(64) float column_state[width][rows];
+    constexpr int token_tile = 8;
+    alignas(64) float vectors[token_tile][inputs][width];
+    alignas(64) float result[token_tile][rows];
+
+    // Each SIMD lane follows one state row, preserving the 64-term order.
+    for (int task = threadIdx; task < heads * tasks_per_head; task += threadDim) {
+        const int h = task / tasks_per_head;
+        const int row = task % tasks_per_head * rows;
+        const int state_offset = (h * width + row) * width;
+        memcpy(row_state, initial + state_offset, sizeof(row_state));
+        for (int j = 0; j < width; ++j)
+            for (int i = 0; i < rows; ++i)
+                column_state[j][i] = row_state[i][j];
+
+        for (int begin = 0; begin < steps; begin += token_tile) {
+            const int remaining = steps - begin;
+            const int count = remaining < token_tile ? remaining : token_tile;
+            const int index = begin * heads + h;
+            // Coalesce strided HBM copies across consecutive tokens.
+            memcpy_stride(vectors, input + index * inputs * width,
+                          count * sizeof(vectors[0]), sizeof(vectors[0]),
+                          {0, (heads - 1) * sizeof(vectors[0])});
+            for (int t = 0; t < count; ++t) {
+                const float* r = vectors[t][0];
+                const float* decay = vectors[t][1];
+                const float* k = vectors[t][2];
+                const float* v = vectors[t][3];
+                const float* kk = vectors[t][4];
+                const float* beta = vectors[t][5];
+                floatv16 correction = 0.0f;
+                for (int j = 0; j < width; ++j) {
+                    floatv16 state_column;
+                    simd_load(state_column, column_state[j]);
+                    const floatv16 unit_key = kk[j];
+                    correction -= state_column * unit_key;
+                }
+                floatv16 values;
+                simd_load(values, v + row);
+                floatv16 y = 0.0f;
+                for (int j = 0; j < width; ++j) {
+                    floatv16 state_column;
+                    simd_load(state_column, column_state[j]);
+                    const floatv16 step_decay = decay[j];
+                    const floatv16 update = kk[j] * beta[j];
+                    const floatv16 key = k[j];
+                    const floatv16 receptance = r[j];
+                    const floatv16 next = state_column * step_decay
+                                         + correction * update + values * key;
+                    simd_store(next, column_state[j]);
+                    y += next * receptance;
+                }
+                simd_store(y, result[t]);
+            }
+            memcpy_stride(output + index * width + row, result,
+                          count * sizeof(result[0]), sizeof(result[0]),
+                          {(heads * width - rows) * sizeof(float), 0});
+        }
+
+        for (int j = 0; j < width; ++j)
+            for (int i = 0; i < rows; ++i)
+                row_state[i][j] = column_state[j][i];
+        memcpy(final + state_offset, row_state, sizeof(row_state));
+    }
+}
+
 extern "C" int tecoops_launch_rwkv7_forward(const void* raw_input, const void* raw_initial, void* raw_output, void* raw_final, int steps, int heads, sdaaStream_t stream) {
     auto input = static_cast<const float*>(raw_input);
     auto initial = static_cast<const float*>(raw_initial);
     auto output = static_cast<float*>(raw_output);
     auto final = static_cast<float*>(raw_final);
     if (heads == 8 && steps > 1) {
-        wkv7_forward<16><<<1, stream>>>(input, initial, output, final, steps, heads);
+        wkv7_forward_simd_8heads<<<1, stream>>>(input, initial, output, final, steps);
     } else {
         wkv7_forward<width><<<1, stream>>>(input, initial, output, final, steps, heads);
     }
@@ -187,6 +260,71 @@ extern "C" int tecoops_launch_rwkv7_mix(const void* raw_current, const void* raw
     auto dest = static_cast<_Float16*>(raw_dest);
     auto next_shift = static_cast<_Float16*>(raw_next_shift);
     decode_mix_fp16<<<1, stream>>>(current, previous, weights, dest, channels, next_shift);
+    return sdaaGetLastError();
+}
+
+__global__ void prefill_mix_fp16(const _Float16* current,
+                                 const _Float16* previous,
+                                 const _Float16* weights, _Float16* dest,
+                                 int steps, int channels) {
+#pragma clang fp contract(off)
+    constexpr int max_channels = 4096;
+    constexpr int tile_steps = 4;
+    constexpr int lanes = 16;
+    constexpr int tile_size = max_channels * tile_steps;
+
+    alignas(64) _Float16 current_tile[max_channels + tile_size];
+    alignas(64) _Float16 delta[tile_size], output[tile_size];
+    alignas(64) _Float16 coeff[inputs * max_channels];
+    if (threadIdx * tile_steps >= steps)
+        return;
+    memcpy(coeff, weights, inputs * channels * sizeof(_Float16));
+    for (int begin = threadIdx * tile_steps; begin < steps; begin += threadDim * tile_steps) {
+        const int rows = steps - begin < tile_steps ? steps - begin : tile_steps;
+        const int elements = rows * channels;
+        if (begin == 0) {
+            memcpy(current_tile, previous, channels * sizeof(_Float16));
+            memcpy(current_tile + channels, current, elements * sizeof(_Float16));
+        } else {
+            memcpy(current_tile, current + (begin - 1) * channels,
+                   (elements + channels) * sizeof(_Float16));
+        }
+
+        for (int i = 0; i < elements; i += lanes) {
+            float16v16 now, old;
+            simd_load(now, current_tile + channels + i);
+            simd_load(old, current_tile + i);
+            const float16v16 difference = old - now;
+            simd_store(difference, delta + i);
+        }
+        for (int branch = 0; branch < inputs; ++branch) {
+            for (int row = 0; row < elements; row += channels) {
+                for (int c = 0; c < channels; c += lanes) {
+                    float16v16 now, difference, weight;
+                    simd_load(now, current_tile + channels + row + c);
+                    simd_load(difference, delta + row + c);
+                    simd_load(weight, coeff + branch * channels + c);
+                    // Keep the same FP16 rounding boundary as two PyTorch operations.
+                    const volatile float16v16 product = weight * difference;
+                    const float16v16 mixed = now + product;
+                    simd_store(mixed, output + row + c);
+                }
+            }
+            memcpy(dest + (branch * steps + begin) * channels, output,
+                   elements * sizeof(_Float16));
+        }
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_prefill_mix(const void* current,
+                                               const void* previous,
+                                               const void* weights, void* dest,
+                                               int steps, int channels,
+                                               sdaaStream_t stream) {
+    prefill_mix_fp16<<<1, stream>>>(static_cast<const _Float16*>(current),
+                                   static_cast<const _Float16*>(previous),
+                                   static_cast<const _Float16*>(weights),
+                                   static_cast<_Float16*>(dest), steps, channels);
     return sdaaGetLastError();
 }
 

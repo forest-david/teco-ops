@@ -106,6 +106,12 @@ tecoopsStatus_t tecoopsRwkv7Decode(
 tecoopsStatus_t tecoopsRwkv7DecodeMix(
     tecoopsHandle_t handle, const void*current, const void*previous, const void*weights, void*dest, int channels, void*next_shift);
 
+// Mix the first token with previous, and each later token with its predecessor.
+// Weights are [6, C], current is [T, C], previous is [C], and dest is [6, T, C].
+tecoopsStatus_t tecoopsRwkv7PrefillMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels);
+
 tecoopsStatus_t tecoopsRwkv7AdjustKv(
     tecoopsHandle_t handle, const void*k, const void*v, const void*a, const void*ka, const void*first, const void*gate, void*out_k, void*out_v, int channels);
 

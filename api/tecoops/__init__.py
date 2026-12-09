@@ -8,6 +8,7 @@ __all__ = ['flatten_rays', 'morton3D_invert', 'reshape_and_cache', 'rms_norm', '
 rwkv7_forward = torch.ops.tecoops.rwkv7_forward
 rwkv7_decode = torch.ops.tecoops.rwkv7_decode
 rwkv7_mix = torch.ops.tecoops.rwkv7_mix
+rwkv7_prefill_mix = torch.ops.tecoops.rwkv7_prefill_mix
 rwkv7_adjust_kv = torch.ops.tecoops.rwkv7_adjust_kv
 rwkv7_prepare_kv = torch.ops.tecoops.rwkv7_prepare_kv
 rwkv7_time_mix_output = torch.ops.tecoops.rwkv7_time_mix_output
@@ -15,7 +16,8 @@ rwkv7_ffn_pointwise = torch.ops.tecoops.rwkv7_ffn_pointwise
 rwkv7_gate_outputs = torch.ops.tecoops.rwkv7_gate_outputs
 
 __all__ += [
-    'rwkv7_forward', 'rwkv7_decode', 'rwkv7_mix', 'rwkv7_adjust_kv',
+    'rwkv7_forward', 'rwkv7_decode', 'rwkv7_mix', 'rwkv7_prefill_mix',
+    'rwkv7_adjust_kv',
     'rwkv7_prepare_kv', 'rwkv7_time_mix_output', 'rwkv7_ffn_pointwise',
     'rwkv7_gate_outputs',
 ]

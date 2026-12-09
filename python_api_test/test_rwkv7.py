@@ -1,5 +1,6 @@
 """RWKV7 operators must preserve state across SDAAGraph replays."""
 
+import pytest
 import torch
 import tecoops
 
@@ -60,8 +61,25 @@ def test_rwkv7_mix_updates_previous():
     torch.testing.assert_close(previous, current, rtol=0, atol=0)
 
 
-def test_rwkv7_forward_multi_token():
-    steps, heads = 3, 8
+def test_rwkv7_prefill_mix_preserves_fp16_rounding():
+    rng = torch.Generator().manual_seed(23)
+    device = "sdaa:0"
+    steps, channels = 129, 4096  # Exercise a partial tile and another SPE pass.
+    weights = (torch.randn((6, channels), generator=rng) * 0.4).half().to(device)
+    for scale in (1.0, 1e-4, 1e-5):
+        current = (torch.randn((steps, channels), generator=rng) * scale).half().to(device)
+        previous = (torch.randn((1, channels), generator=rng) * scale).half().to(device)
+        previous_before = previous.cpu()
+        delta = torch.cat((previous, current[:-1])) - current
+        expected = torch.stack([current + coeff * delta for coeff in weights])
+        out = current.new_empty((6, steps, channels))
+        tecoops.rwkv7_prefill_mix(current, previous, weights, out)
+        assert torch.equal(out.cpu().view(torch.int16), expected.cpu().view(torch.int16))
+        assert torch.equal(previous.cpu().view(torch.int16), previous_before.view(torch.int16))
+
+
+@pytest.mark.parametrize("steps, heads", [(3, 8), (19, 8), (3, 4)])
+def test_rwkv7_forward_multi_token(steps, heads):
     rng = torch.Generator().manual_seed(31)
     packed = torch.rand((steps, heads, 6, 64), generator=rng) * 0.1
     packed[:, :, 1] += 0.75

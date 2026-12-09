@@ -25,6 +25,8 @@
 // OF SUCH DAMAGE.
 
 
+#include <climits>
+
 #include "interface/include/tecoops.h"
 
 extern "C" int tecoops_launch_rwkv7_forward(const void* input,
@@ -103,6 +105,31 @@ tecoopsStatus_t tecoopsRwkv7DecodeMix(
   }
   return tecoops_launch_rwkv7_mix(current, previous, weights, dest, channels,
                                   next_shift, stream) == sdaaSuccess
+             ? TECOOPS_STATUS_SUCCESS
+             : TECOOPS_STATUS_INTERNAL_ERROR;
+}
+
+extern "C" int tecoops_launch_rwkv7_prefill_mix(
+    const void* current, const void* previous, const void* weights, void* dest,
+    int steps, int channels, sdaaStream_t stream);
+tecoopsStatus_t tecoopsRwkv7PrefillMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels) {
+  if (!handle) {
+    return TECOOPS_STATUS_NOT_INITIALIZED;
+  }
+  if (!current || !previous || !weights || !dest || channels <= 0 ||
+      channels > 4096 || channels % 64 != 0 || steps <= 0 ||
+      steps > INT_MAX / 6 / channels) {
+    return TECOOPS_STATUS_BAD_PARAM;
+  }
+  sdaaStream_t stream;
+  const auto status = tecoopsGetStream(handle, &stream);
+  if (status != TECOOPS_STATUS_SUCCESS) {
+    return status;
+  }
+  return tecoops_launch_rwkv7_prefill_mix(current, previous, weights, dest,
+                                           steps, channels, stream) == sdaaSuccess
              ? TECOOPS_STATUS_SUCCESS
              : TECOOPS_STATUS_INTERNAL_ERROR;
 }

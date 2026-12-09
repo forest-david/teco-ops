@@ -151,6 +151,33 @@ void rwkv7_mix(const at::Tensor& current,
       next_shift ? next_shift->mutable_data_ptr() : nullptr));
 }
 
+void rwkv7_prefill_mix(const at::Tensor& current,
+                       const at::Tensor& previous,
+                       const at::Tensor& weights,
+                       const at::Tensor& dest) {
+  TORCH_CHECK(current.dim() == 2, "RWKV7 prefill expects current [T, C]");
+  const auto steps = current.size(0);
+  const auto channels = current.size(1);
+  TORCH_CHECK(channels > 0 && channels <= 4096 && channels % 64 == 0,
+              "Invalid RWKV7 prefill channels");
+  TORCH_CHECK(steps > 0 && steps <= INT_MAX / 6 / channels,
+              "Invalid RWKV7 prefill steps");
+  TORCH_CHECK(weights.dim() == 2 && weights.size(0) == 6 &&
+                  weights.size(1) == channels && dest.dim() == 3 &&
+                  dest.size(0) == 6 && dest.size(1) == steps &&
+                  dest.size(2) == channels,
+              "RWKV7 prefill expects weights [6, C] and dest [6, T, C]");
+  check_tensor(current, current, at::kHalf, steps * channels, "current");
+  check_tensor(previous, current, at::kHalf, channels, "previous");
+  check_tensor(weights, current, at::kHalf, 6 * channels, "weights");
+  check_tensor(dest, current, at::kHalf, 6 * steps * channels, "dest");
+  const c10::DeviceGuard guard(current.device());
+  check_status(tecoopsRwkv7PrefillMix(
+      current_handle(), current.const_data_ptr(), previous.const_data_ptr(),
+      weights.const_data_ptr(), dest.mutable_data_ptr(),
+      static_cast<int>(steps), static_cast<int>(channels)));
+}
+
 void rwkv7_adjust_kv(const at::Tensor& k,
                      const at::Tensor& v,
                      const at::Tensor& a,
@@ -336,6 +363,10 @@ TORCH_LIBRARY_FRAGMENT(tecoops, ops) {
       "rwkv7_mix(Tensor current, Tensor(s) previous, Tensor weights, "
       "Tensor(d!) dest, int channels, Tensor(s!)? next_shift) -> ()");
   ops.impl("rwkv7_mix", c10::DispatchKey::PrivateUse1, &rwkv7_mix);
+  ops.def(
+      "rwkv7_prefill_mix(Tensor current, Tensor previous, Tensor weights, "
+      "Tensor(d!) dest) -> ()");
+  ops.impl("rwkv7_prefill_mix", c10::DispatchKey::PrivateUse1, &rwkv7_prefill_mix);
   ops.def(
       "rwkv7_adjust_kv(Tensor k, Tensor v, Tensor a, Tensor ka, Tensor first, "
       "Tensor gate, Tensor(g!) out_k, Tensor(h!) out_v, int channels) -> ()");
