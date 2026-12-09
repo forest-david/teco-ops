@@ -134,7 +134,9 @@ extern "C" int tecoops_launch_rwkv7_decode(const void* raw_r, const void* raw_de
     auto a = static_cast<const _Float16*>(raw_a);
     auto cache = static_cast<float*>(raw_cache);
     auto output = static_cast<_Float16*>(raw_output);
-    if (heads <= 8)
+    // TP8 has eight local heads. Sixteen rows reduce repeated input loads
+    // while leaving 32 independent tasks for the SDAA processing elements.
+    if (heads < 8)
         wkv7_decode_fp16<8><<<1, stream>>>(r, decay, k, v, kk, a, cache, output, heads);
     else if (heads <= 16)
         wkv7_decode_fp16<16><<<1, stream>>>(r, decay, k, v, kk, a, cache, output, heads);
