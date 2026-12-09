@@ -33,13 +33,19 @@ using namespace sdaa;
 constexpr int width = 64;
 constexpr int inputs = 6;
 
+template <int rows>
 __global__ void wkv7_forward(const float* input, const float* initial,
                              float* output, float* final, int steps, int heads) {
-    alignas(32) float state[width][width];
+    static_assert(width % rows == 0);
+    alignas(32) float state[rows][width];
     alignas(32) float vectors[inputs][width];
-    alignas(32) float result[width];
-    for (int h = threadIdx; h < heads; h += threadDim) {
-        const int state_offset = h * width * width;
+    alignas(32) float result[rows];
+    constexpr int tasks_per_head = width / rows;
+    // Each task advances its own state rows through the entire token chunk.
+    for (int task = threadIdx; task < heads * tasks_per_head; task += threadDim) {
+        const int h = task / tasks_per_head;
+        const int row = task % tasks_per_head * rows;
+        const int state_offset = (h * width + row) * width;
         memcpy(state, initial + state_offset, sizeof(state));
         for (int t = 0; t < steps; ++t) {
             const int index = t * heads + h;
@@ -50,20 +56,20 @@ __global__ void wkv7_forward(const float* input, const float* initial,
             const float* v = vectors[3];
             const float* kk = vectors[4];
             const float* beta = vectors[5];
-            for (int i = 0; i < width; ++i) {
+            for (int i = 0; i < rows; ++i) {
                 float correction = 0.0f;
                 for (int j = 0; j < width; ++j)
                     correction -= state[i][j] * kk[j];
                 float y = 0.0f;
                 for (int j = 0; j < width; ++j) {
                     float s = state[i][j] * decay[j]
-                            + correction * (kk[j] * beta[j]) + v[i] * k[j];
+                            + correction * (kk[j] * beta[j]) + v[row + i] * k[j];
                     state[i][j] = s;
                     y += s * r[j];
                 }
                 result[i] = y;
             }
-            memcpy(output + index * width, result, sizeof(result));
+            memcpy(output + index * width + row, result, sizeof(result));
         }
         memcpy(final + state_offset, state, sizeof(state));
     }
@@ -74,7 +80,11 @@ extern "C" int tecoops_launch_rwkv7_forward(const void* raw_input, const void* r
     auto initial = static_cast<const float*>(raw_initial);
     auto output = static_cast<float*>(raw_output);
     auto final = static_cast<float*>(raw_final);
-    wkv7_forward<<<1, stream>>>(input, initial, output, final, steps, heads);
+    if (heads == 8 && steps > 1) {
+        wkv7_forward<16><<<1, stream>>>(input, initial, output, final, steps, heads);
+    } else {
+        wkv7_forward<width><<<1, stream>>>(input, initial, output, final, steps, heads);
+    }
     return sdaaGetLastError();
 }
 
