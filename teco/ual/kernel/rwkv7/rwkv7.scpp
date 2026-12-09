@@ -1,0 +1,422 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+
+#include <sdaa_runtime.h>
+#include <string.h>
+
+using namespace sdaa;
+
+constexpr int width = 64;
+constexpr int inputs = 6;
+
+__global__ void wkv7_forward(const float* input, const float* initial,
+                             float* output, float* final, int steps, int heads) {
+    alignas(32) float state[width][width];
+    alignas(32) float vectors[inputs][width];
+    alignas(32) float result[width];
+    for (int h = threadIdx; h < heads; h += threadDim) {
+        const int state_offset = h * width * width;
+        memcpy(state, initial + state_offset, sizeof(state));
+        for (int t = 0; t < steps; ++t) {
+            const int index = t * heads + h;
+            memcpy(vectors, input + index * inputs * width, sizeof(vectors));
+            const float* r = vectors[0];
+            const float* decay = vectors[1];
+            const float* k = vectors[2];
+            const float* v = vectors[3];
+            const float* kk = vectors[4];
+            const float* beta = vectors[5];
+            for (int i = 0; i < width; ++i) {
+                float correction = 0.0f;
+                for (int j = 0; j < width; ++j)
+                    correction -= state[i][j] * kk[j];
+                float y = 0.0f;
+                for (int j = 0; j < width; ++j) {
+                    float s = state[i][j] * decay[j]
+                            + correction * (kk[j] * beta[j]) + v[i] * k[j];
+                    state[i][j] = s;
+                    y += s * r[j];
+                }
+                result[i] = y;
+            }
+            memcpy(output + index * width, result, sizeof(result));
+        }
+        memcpy(final + state_offset, state, sizeof(state));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_forward(const void* raw_input, const void* raw_initial, void* raw_output, void* raw_final, int steps, int heads, sdaaStream_t stream) {
+    auto input = static_cast<const float*>(raw_input);
+    auto initial = static_cast<const float*>(raw_initial);
+    auto output = static_cast<float*>(raw_output);
+    auto final = static_cast<float*>(raw_final);
+    wkv7_forward<<<1, stream>>>(input, initial, output, final, steps, heads);
+    return sdaaGetLastError();
+}
+
+template <int rows>
+__global__ void wkv7_decode_fp16(const _Float16* r_hbm, const _Float16* decay_hbm,
+                                 const _Float16* k_hbm, const _Float16* v_hbm,
+                                 const _Float16* kk_hbm, const _Float16* a_hbm,
+                                 float* cache, _Float16* output, int heads) {
+    alignas(32) float state[rows][width];
+    alignas(32) _Float16 input[inputs][width];
+    alignas(32) float r[width], decay[width], k[width], v[width], kk[width], update[width];
+    alignas(32) _Float16 result[rows];
+    constexpr int tasks_per_head = width / rows;
+    for (int task = threadIdx; task < heads * tasks_per_head; task += threadDim) {
+        const int h = task / tasks_per_head;
+        const int row = task % tasks_per_head * rows;
+        const int offset = h * width;
+        const int state_offset = (offset + row) * width;
+        memcpy(state, cache + state_offset, sizeof(state));
+        memcpy(input[0], r_hbm + offset, sizeof(input[0]));
+        memcpy(input[1], decay_hbm + offset, sizeof(input[1]));
+        memcpy(input[2], k_hbm + offset, sizeof(input[2]));
+        memcpy(input[3], v_hbm + offset, sizeof(input[3]));
+        memcpy(input[4], kk_hbm + offset, sizeof(input[4]));
+        memcpy(input[5], a_hbm + offset, sizeof(input[5]));
+        for (int j = 0; j < width; ++j) {
+            r[j] = static_cast<float>(input[0][j]);
+            decay[j] = static_cast<float>(input[1][j]);
+            k[j] = static_cast<float>(input[2][j]);
+            v[j] = static_cast<float>(input[3][j]);
+            kk[j] = static_cast<float>(input[4][j]);
+            update[j] = kk[j] * static_cast<float>(input[5][j]);
+        }
+        for (int i = 0; i < rows; ++i) {
+            float correction = 0.0f;
+            for (int j = 0; j < width; ++j)
+                correction -= state[i][j] * kk[j];
+            float y = 0.0f;
+            for (int j = 0; j < width; ++j) {
+                const float s = state[i][j] * decay[j] + correction * update[j] + v[row + i] * k[j];
+                state[i][j] = s;
+                y += s * r[j];
+            }
+            result[i] = static_cast<_Float16>(y);
+        }
+        memcpy(output + offset + row, result, sizeof(result));
+        memcpy(cache + state_offset, state, sizeof(state));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_decode(const void* raw_r, const void* raw_decay, const void* raw_k, const void* raw_v, const void* raw_kk, const void* raw_a, void* raw_cache, void* raw_output, int heads, sdaaStream_t stream) {
+    auto r = static_cast<const _Float16*>(raw_r);
+    auto decay = static_cast<const _Float16*>(raw_decay);
+    auto k = static_cast<const _Float16*>(raw_k);
+    auto v = static_cast<const _Float16*>(raw_v);
+    auto kk = static_cast<const _Float16*>(raw_kk);
+    auto a = static_cast<const _Float16*>(raw_a);
+    auto cache = static_cast<float*>(raw_cache);
+    auto output = static_cast<_Float16*>(raw_output);
+    if (heads <= 8)
+        wkv7_decode_fp16<8><<<1, stream>>>(r, decay, k, v, kk, a, cache, output, heads);
+    else if (heads <= 16)
+        wkv7_decode_fp16<16><<<1, stream>>>(r, decay, k, v, kk, a, cache, output, heads);
+    else
+        wkv7_decode_fp16<64><<<1, stream>>>(r, decay, k, v, kk, a, cache, output, heads);
+    return sdaaGetLastError();
+}
+
+__global__ void decode_mix_fp16(const _Float16* current, const _Float16* previous,
+                               const _Float16* weights, _Float16* dest, int channels,
+                               _Float16* next_shift) {
+    constexpr int tile = 64;
+    constexpr int columns = 6;
+    alignas(32) _Float16 x[tile], old[tile], coeff[tile], out[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(x, current + offset, sizeof(x));
+        memcpy(old, previous + offset, sizeof(old));
+        if (next_shift != nullptr)
+            memcpy(next_shift + offset, x, sizeof(x));
+        for (int j = 0; j < tile; ++j)
+            old[j] = static_cast<_Float16>(static_cast<float>(old[j]) - static_cast<float>(x[j]));
+        for (int branch = 0; branch < columns; ++branch) {
+            const int base = branch * channels + offset;
+            memcpy(coeff, weights + base, sizeof(coeff));
+            for (int j = 0; j < tile; ++j) {
+                const volatile _Float16 delta = static_cast<_Float16>(static_cast<float>(coeff[j]) * static_cast<float>(old[j]));
+                out[j] = static_cast<_Float16>(static_cast<float>(x[j]) + static_cast<float>(delta));
+            }
+            memcpy(dest + base, out, sizeof(out));
+        }
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_mix(const void* raw_current, const void* raw_previous, const void* raw_weights, void* raw_dest, int channels, void* raw_next_shift, sdaaStream_t stream) {
+    auto current = static_cast<const _Float16*>(raw_current);
+    auto previous = static_cast<const _Float16*>(raw_previous);
+    auto weights = static_cast<const _Float16*>(raw_weights);
+    auto dest = static_cast<_Float16*>(raw_dest);
+    auto next_shift = static_cast<_Float16*>(raw_next_shift);
+    decode_mix_fp16<<<1, stream>>>(current, previous, weights, dest, channels, next_shift);
+    return sdaaGetLastError();
+}
+
+__global__ void decode_adjust_kv(const _Float16* k, const _Float16* v, const _Float16* a,
+                                const _Float16* ka, const _Float16* first,
+                                const _Float16* gate, _Float16* out_k, _Float16* out_v,
+                                int channels) {
+    constexpr int tile = 16;
+    alignas(32) _Float16 key[tile], value[tile], alpha[tile], ka_local[tile], v_first[tile], v_gate[tile];
+    alignas(32) _Float16 k_adjusted[tile], v_adjusted[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(key, k + offset, sizeof(key));
+        memcpy(value, v + offset, sizeof(value));
+        memcpy(alpha, a + offset, sizeof(alpha));
+        memcpy(ka_local, ka + offset, sizeof(ka_local));
+        memcpy(v_first, first + offset, sizeof(v_first));
+        memcpy(v_gate, gate + offset, sizeof(v_gate));
+        for (int j = 0; j < tile; ++j) {
+            const volatile _Float16 gate_shift = static_cast<_Float16>(static_cast<float>(alpha[j]) - 1.0f);
+            const volatile _Float16 k_delta = static_cast<_Float16>(static_cast<float>(gate_shift) * ka_local[j]);
+            const volatile _Float16 k_factor = static_cast<_Float16>(1.0f + static_cast<float>(k_delta));
+            k_adjusted[j] = static_cast<_Float16>(static_cast<float>(key[j]) * k_factor);
+            const volatile _Float16 distance = static_cast<_Float16>(static_cast<float>(v_first[j]) - value[j]);
+            const volatile _Float16 blend = static_cast<_Float16>(static_cast<float>(distance) * v_gate[j]);
+            v_adjusted[j] = static_cast<_Float16>(static_cast<float>(value[j]) + blend);
+        }
+        memcpy(out_k + offset, k_adjusted, sizeof(k_adjusted));
+        memcpy(out_v + offset, v_adjusted, sizeof(v_adjusted));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_adjust_kv(const void* raw_k, const void* raw_v, const void* raw_a, const void* raw_ka, const void* raw_first, const void* raw_gate, void* raw_out_k, void* raw_out_v, int channels, sdaaStream_t stream) {
+    auto k = static_cast<const _Float16*>(raw_k);
+    auto v = static_cast<const _Float16*>(raw_v);
+    auto a = static_cast<const _Float16*>(raw_a);
+    auto ka = static_cast<const _Float16*>(raw_ka);
+    auto first = static_cast<const _Float16*>(raw_first);
+    auto gate = static_cast<const _Float16*>(raw_gate);
+    auto out_k = static_cast<_Float16*>(raw_out_k);
+    auto out_v = static_cast<_Float16*>(raw_out_v);
+    decode_adjust_kv<<<1, stream>>>(k, v, a, ka, first, gate, out_k, out_v, channels);
+    return sdaaGetLastError();
+}
+
+#include <math.h>
+
+__global__ void decode_prepare_kv(const _Float16* k, const _Float16* v, const _Float16* a,
+                                  const _Float16* ka, const _Float16* first, const _Float16* gate,
+                                  const _Float16* kk_weight, _Float16* out_k, _Float16* out_v,
+                                  _Float16* out_kk, int heads) {
+    alignas(32) _Float16 key[width], value[width], alpha[width], ka_local[width];
+    alignas(32) _Float16 v_first[width], v_gate[width], kk_local[width], unit_key[width];
+    alignas(32) _Float16 k_adjusted[width], v_adjusted[width];
+    for (int h = threadIdx; h < heads; h += threadDim) {
+        const int base = h * width;
+        memcpy(key, k + base, sizeof(key));
+        memcpy(value, v + base, sizeof(value));
+        memcpy(alpha, a + base, sizeof(alpha));
+        memcpy(ka_local, ka + base, sizeof(ka_local));
+        memcpy(v_first, first + base, sizeof(v_first));
+        memcpy(v_gate, gate + base, sizeof(v_gate));
+        memcpy(kk_local, kk_weight + base, sizeof(kk_local));
+        float sum_squares = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            const volatile _Float16 product = static_cast<_Float16>(static_cast<float>(key[j]) * kk_local[j]);
+            unit_key[j] = product;
+            const float x = static_cast<float>(product);
+            sum_squares += x * x;
+        }
+        // linalg.vector_norm rounds to FP16 before normalize divides by the norm.
+        const volatile _Float16 norm = static_cast<_Float16>(sqrtf(sum_squares));
+        const float divisor = static_cast<float>(norm);
+        for (int j = 0; j < width; ++j) {
+            unit_key[j] = static_cast<_Float16>(static_cast<float>(unit_key[j]) / divisor);
+            const volatile _Float16 gate_shift = static_cast<_Float16>(static_cast<float>(alpha[j]) - 1.0f);
+            const volatile _Float16 k_delta = static_cast<_Float16>(static_cast<float>(gate_shift) * ka_local[j]);
+            const volatile _Float16 k_factor = static_cast<_Float16>(1.0f + static_cast<float>(k_delta));
+            k_adjusted[j] = static_cast<_Float16>(static_cast<float>(key[j]) * k_factor);
+            const volatile _Float16 distance = static_cast<_Float16>(static_cast<float>(v_first[j]) - value[j]);
+            const volatile _Float16 blend = static_cast<_Float16>(static_cast<float>(distance) * v_gate[j]);
+            v_adjusted[j] = static_cast<_Float16>(static_cast<float>(value[j]) + blend);
+        }
+        memcpy(out_k + base, k_adjusted, sizeof(k_adjusted));
+        memcpy(out_v + base, v_adjusted, sizeof(v_adjusted));
+        memcpy(out_kk + base, unit_key, sizeof(unit_key));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_prepare_kv(const void* raw_k, const void* raw_v, const void* raw_a, const void* raw_ka, const void* raw_first, const void* raw_gate, const void* raw_kk_weight, void* raw_out_k, void* raw_out_v, void* raw_out_kk, int heads, sdaaStream_t stream) {
+    auto k = static_cast<const _Float16*>(raw_k);
+    auto v = static_cast<const _Float16*>(raw_v);
+    auto a = static_cast<const _Float16*>(raw_a);
+    auto ka = static_cast<const _Float16*>(raw_ka);
+    auto first = static_cast<const _Float16*>(raw_first);
+    auto gate = static_cast<const _Float16*>(raw_gate);
+    auto kk_weight = static_cast<const _Float16*>(raw_kk_weight);
+    auto out_k = static_cast<_Float16*>(raw_out_k);
+    auto out_v = static_cast<_Float16*>(raw_out_v);
+    auto out_kk = static_cast<_Float16*>(raw_out_kk);
+    decode_prepare_kv<<<1, stream>>>(k, v, a, ka, first, gate, kk_weight, out_k, out_v, out_kk, heads);
+    return sdaaGetLastError();
+}
+
+__global__ void time_mix_output_fp16(const _Float16* wkv, const _Float16* r,
+                                       const _Float16* k, const _Float16* v,
+                                       const _Float16* rk, const _Float16* gain,
+                                       const _Float16* weight, const _Float16* bias,
+                                       _Float16* output, float eps, int heads) {
+    alignas(32) _Float16 y[width], r_local[width], k_local[width], val[width];
+    alignas(32) _Float16 rk_local[width], g[width], scale[width], offset[width], out[width];
+    for (int h = threadIdx; h < heads; h += threadDim) {
+        const int base = h * width;
+        memcpy(y, wkv + base, sizeof(y));
+        memcpy(r_local, r + base, sizeof(r_local));
+        memcpy(k_local, k + base, sizeof(k_local));
+        memcpy(val, v + base, sizeof(val));
+        memcpy(rk_local, rk + base, sizeof(rk_local));
+        memcpy(g, gain + base, sizeof(g));
+        memcpy(scale, weight + base, sizeof(scale));
+        memcpy(offset, bias + base, sizeof(offset));
+        float mean = 0.0f;
+        float bonus = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            mean += static_cast<float>(y[j]);
+            const volatile _Float16 product = static_cast<_Float16>(static_cast<float>(r_local[j]) * k_local[j]);
+            const volatile _Float16 weighted = static_cast<_Float16>(static_cast<float>(product) * rk_local[j]);
+            bonus += static_cast<float>(weighted);
+        }
+        mean *= 1.0f / width;
+        float sum_squares = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            const float centered = static_cast<float>(y[j]) - mean;
+            sum_squares += centered * centered;
+        }
+        const float inv_std = 1.0f / sqrtf(sum_squares / width + eps);
+        const volatile _Float16 bonus_half = static_cast<_Float16>(bonus);
+        for (int j = 0; j < width; ++j) {
+            const float normal = (static_cast<float>(y[j]) - mean) * inv_std;
+            const volatile _Float16 scaled = static_cast<_Float16>(normal * scale[j] + offset[j]);
+            const volatile _Float16 correction = static_cast<_Float16>(static_cast<float>(bonus_half) * val[j]);
+            const volatile _Float16 combined = static_cast<_Float16>(static_cast<float>(scaled) + correction);
+            out[j] = static_cast<_Float16>(static_cast<float>(combined) * g[j]);
+        }
+        memcpy(output + base, out, sizeof(out));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_time_mix_output(const void* raw_wkv, const void* raw_r, const void* raw_k, const void* raw_v, const void* raw_rk, const void* raw_gain, const void* raw_weight, const void* raw_bias, void* raw_output, float eps, int heads, sdaaStream_t stream) {
+    auto wkv = static_cast<const _Float16*>(raw_wkv);
+    auto r = static_cast<const _Float16*>(raw_r);
+    auto k = static_cast<const _Float16*>(raw_k);
+    auto v = static_cast<const _Float16*>(raw_v);
+    auto rk = static_cast<const _Float16*>(raw_rk);
+    auto gain = static_cast<const _Float16*>(raw_gain);
+    auto weight = static_cast<const _Float16*>(raw_weight);
+    auto bias = static_cast<const _Float16*>(raw_bias);
+    auto output = static_cast<_Float16*>(raw_output);
+    time_mix_output_fp16<<<1, stream>>>(wkv, r, k, v, rk, gain, weight, bias, output, eps, heads);
+    return sdaaGetLastError();
+}
+
+template <bool mix>
+__global__ void ffn_decode_pointwise(const _Float16* input, const _Float16* old,
+                                    const _Float16* coeff, _Float16* output,
+                                    int channels, _Float16* next_shift) {
+    constexpr int tile = 64;
+    alignas(32) _Float16 x[tile], previous[tile], weight[tile], out[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(x, input + offset, sizeof(x));
+        if constexpr (mix) {
+            memcpy(previous, old + offset, sizeof(previous));
+            if (next_shift != nullptr)
+                memcpy(next_shift + offset, x, sizeof(x));
+            memcpy(weight, coeff + offset, sizeof(weight));
+        }
+        for (int j = 0; j < tile; ++j) {
+            const float cur = static_cast<float>(x[j]);
+            if constexpr (mix) {
+                const volatile _Float16 delta = static_cast<_Float16>(static_cast<float>(previous[j]) - cur);
+                const volatile _Float16 added = static_cast<_Float16>(static_cast<float>(delta) * weight[j]);
+                out[j] = static_cast<_Float16>(cur + static_cast<float>(added));
+            } else {
+                const float relu = cur < 0.0f ? 0.0f : cur;
+                out[j] = static_cast<_Float16>(relu * relu);
+            }
+        }
+        memcpy(output + offset, out, sizeof(out));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_ffn_pointwise(const void* raw_input, const void* raw_old, const void* raw_coeff, void* raw_output, int channels, int mix, void* raw_next_shift, sdaaStream_t stream) {
+    auto input = static_cast<const _Float16*>(raw_input);
+    auto old = static_cast<const _Float16*>(raw_old);
+    auto coeff = static_cast<const _Float16*>(raw_coeff);
+    auto output = static_cast<_Float16*>(raw_output);
+    auto next_shift = static_cast<_Float16*>(raw_next_shift);
+    if (mix)
+        ffn_decode_pointwise<true><<<1, stream>>>(input, old, coeff, output, channels, next_shift);
+    else
+        ffn_decode_pointwise<false><<<1, stream>>>(input, nullptr, nullptr, output, channels, nullptr);
+    return sdaaGetLastError();
+}
+
+__global__ void decode_gate_outputs(const _Float16* w, const _Float16* a, const _Float16* v,
+                                    const _Float16* w0, const _Float16* a0, const _Float16* v0,
+                                    _Float16* decay, _Float16* alpha, _Float16* gate, int channels) {
+    constexpr int tile = 16;
+    alignas(32) _Float16 w_local[tile], a_local[tile], v_local[tile];
+    alignas(32) _Float16 w_bias[tile], a_bias[tile], v_bias[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(w_local, w + offset, sizeof(w_local));
+        memcpy(a_local, a + offset, sizeof(a_local));
+        memcpy(v_local, v + offset, sizeof(v_local));
+        memcpy(w_bias, w0 + offset, sizeof(w_bias));
+        memcpy(a_bias, a0 + offset, sizeof(a_bias));
+        memcpy(v_bias, v0 + offset, sizeof(v_bias));
+        for (int j = 0; j < tile; ++j) {
+            const volatile _Float16 w_sum = static_cast<_Float16>(static_cast<float>(w_local[j]) + w_bias[j]);
+            const volatile _Float16 a_sum = static_cast<_Float16>(static_cast<float>(a_local[j]) + a_bias[j]);
+            const volatile _Float16 v_sum = static_cast<_Float16>(static_cast<float>(v_local[j]) + v_bias[j]);
+            const volatile _Float16 w_sig = static_cast<_Float16>(1.f / (1.f + expf(-static_cast<float>(w_sum))));
+            const volatile _Float16 log_w = static_cast<_Float16>(-0.6065306597126334f * static_cast<float>(w_sig));
+            w_local[j] = static_cast<_Float16>(expf(static_cast<float>(log_w)));
+            a_local[j] = static_cast<_Float16>(1.f / (1.f + expf(-static_cast<float>(a_sum))));
+            v_local[j] = static_cast<_Float16>(1.f / (1.f + expf(-static_cast<float>(v_sum))));
+        }
+        memcpy(decay + offset, w_local, sizeof(w_local));
+        memcpy(alpha + offset, a_local, sizeof(a_local));
+        memcpy(gate + offset, v_local, sizeof(v_local));
+    }
+}
+
+extern "C" int tecoops_launch_rwkv7_gate_outputs(const void* raw_w, const void* raw_a, const void* raw_v, const void* raw_w0, const void* raw_a0, const void* raw_v0, void* raw_decay, void* raw_alpha, void* raw_gate, int channels, sdaaStream_t stream) {
+    auto w = static_cast<const _Float16*>(raw_w);
+    auto a = static_cast<const _Float16*>(raw_a);
+    auto v = static_cast<const _Float16*>(raw_v);
+    auto w0 = static_cast<const _Float16*>(raw_w0);
+    auto a0 = static_cast<const _Float16*>(raw_a0);
+    auto v0 = static_cast<const _Float16*>(raw_v0);
+    auto decay = static_cast<_Float16*>(raw_decay);
+    auto alpha = static_cast<_Float16*>(raw_alpha);
+    auto gate = static_cast<_Float16*>(raw_gate);
+    decode_gate_outputs<<<1, stream>>>(w, a, v, w0, a0, v0, decay, alpha, gate, channels);
+    return sdaaGetLastError();
+}
