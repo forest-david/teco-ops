@@ -228,7 +228,7 @@ extern "C" int tecoops_launch_rwkv7_decode(const void* raw_r, const void* raw_de
     return sdaaGetLastError();
 }
 
-__global__ void decode_mix_fp16(const _Float16* current, const _Float16* previous,
+__global__ void decode_mix_scalar_fp16(const _Float16* current, const _Float16* previous,
                                const _Float16* weights, _Float16* dest, int channels,
                                _Float16* next_shift) {
     constexpr int tile = 64;
@@ -253,13 +253,56 @@ __global__ void decode_mix_fp16(const _Float16* current, const _Float16* previou
     }
 }
 
+template <int tile>
+__global__ void decode_mix_fp16(const _Float16* current, const _Float16* previous,
+                               const _Float16* weights, _Float16* dest, int channels,
+                               _Float16* next_shift) {
+#pragma clang fp contract(off)
+    constexpr int lanes = 16;
+    alignas(64) _Float16 x[tile], delta[tile], coeff[inputs][tile], out[inputs][tile];
+    const size_t stride = (channels - tile) * sizeof(_Float16);
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(x, current + offset, sizeof(x));
+        memcpy(delta, previous + offset, sizeof(delta));
+        memcpy_stride(coeff, weights + offset, sizeof(coeff), sizeof(coeff[0]), {0, stride});
+        if (next_shift != nullptr)
+            memcpy(next_shift + offset, x, sizeof(x));
+        for (int j = 0; j < tile; j += lanes) {
+            float16v16 now, old;
+            simd_load(now, x + j);
+            simd_load(old, delta + j);
+            const floatv16 xf = __builtin_convertvector(now, floatv16);
+            const floatv16 of = __builtin_convertvector(old, floatv16);
+            // Match the three separate FP16 operations in the model. The
+            // volatile intermediates preserve the two FP16 rounding boundaries.
+            const volatile float16v16 diff_half = __builtin_convertvector(of - xf, float16v16);
+            const floatv16 difference = __builtin_convertvector(diff_half, floatv16);
+            for (int branch = 0; branch < inputs; ++branch) {
+                float16v16 weight;
+                simd_load(weight, coeff[branch] + j);
+                const floatv16 wf = __builtin_convertvector(weight, floatv16);
+                const volatile float16v16 product = __builtin_convertvector(wf * difference, float16v16);
+                const float16v16 mixed = __builtin_convertvector(
+                    xf + __builtin_convertvector(product, floatv16), float16v16);
+                simd_store(mixed, out[branch] + j);
+            }
+        }
+        memcpy_stride(dest + offset, out, sizeof(out), sizeof(out[0]), {stride, 0});
+    }
+}
+
 extern "C" int tecoops_launch_rwkv7_mix(const void* raw_current, const void* raw_previous, const void* raw_weights, void* raw_dest, int channels, void* raw_next_shift, sdaaStream_t stream) {
     auto current = static_cast<const _Float16*>(raw_current);
     auto previous = static_cast<const _Float16*>(raw_previous);
     auto weights = static_cast<const _Float16*>(raw_weights);
     auto dest = static_cast<_Float16*>(raw_dest);
     auto next_shift = static_cast<_Float16*>(raw_next_shift);
-    decode_mix_fp16<<<1, stream>>>(current, previous, weights, dest, channels, next_shift);
+    if (channels % 128 == 0) {
+        decode_mix_fp16<128><<<1, stream>>>(current, previous, weights, dest, channels, next_shift);
+    } else {
+        // Preserve the prior handling of widths with only 64-channel alignment.
+        decode_mix_scalar_fp16<<<1, stream>>>(current, previous, weights, dest, channels, next_shift);
+    }
     return sdaaGetLastError();
 }
 
