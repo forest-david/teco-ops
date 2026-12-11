@@ -84,7 +84,7 @@ __global__ void wkv7_forward_simd_8heads(const float* input, const float* initia
     alignas(64) float row_state[rows][width];
     alignas(64) float column_state[width][rows];
     constexpr int token_tile = 8;
-    alignas(64) float vectors[token_tile][inputs][width];
+    alignas(64) float vectors[2][token_tile][inputs][width];
     alignas(64) float result[token_tile][rows];
 
     // Each SIMD lane follows one state row, preserving the 64-term order.
@@ -97,22 +97,38 @@ __global__ void wkv7_forward_simd_8heads(const float* input, const float* initia
             for (int i = 0; i < rows; ++i)
                 column_state[j][i] = row_state[i][j];
 
+        // Prefetch the next strided token tile while processing the current tile.
+        constexpr size_t record = sizeof(vectors[0][0]);
+        int buffer = 0;
+        const int first_count = steps < token_tile ? steps : token_tile;
+        memcpy_async(vectors[buffer], input + h * inputs * width,
+                     first_count * record, record, {0, (heads - 1) * record},
+                     MemcpyGlobalToSpm);
+        memcpy_wait();
         for (int begin = 0; begin < steps; begin += token_tile) {
             const int remaining = steps - begin;
             const int count = remaining < token_tile ? remaining : token_tile;
             const int index = begin * heads + h;
-            // Coalesce strided HBM copies across consecutive tokens.
-            memcpy_stride(vectors, input + index * inputs * width,
-                          count * sizeof(vectors[0]), sizeof(vectors[0]),
-                          {0, (heads - 1) * sizeof(vectors[0])});
+            const int next = begin + token_tile;
+            const bool has_next = next < steps;
+            if (has_next) {
+                const int tail = steps - next;
+                const int next_count = tail < token_tile ? tail : token_tile;
+                const size_t next_index = static_cast<size_t>(next) * heads + h;
+                memcpy_async(vectors[1 - buffer], input + next_index * inputs * width,
+                             next_count * record, record, {0, (heads - 1) * record},
+                             MemcpyGlobalToSpm);
+            }
             for (int t = 0; t < count; ++t) {
-                const float* r = vectors[t][0];
-                const float* decay = vectors[t][1];
-                const float* k = vectors[t][2];
-                const float* v = vectors[t][3];
-                const float* kk = vectors[t][4];
-                const float* beta = vectors[t][5];
+                const float* r = vectors[buffer][t][0];
+                const float* decay = vectors[buffer][t][1];
+                const float* k = vectors[buffer][t][2];
+                const float* v = vectors[buffer][t][3];
+                const float* kk = vectors[buffer][t][4];
+                const float* beta = vectors[buffer][t][5];
+                // Unroll both column loops without regrouping FP32 sums.
                 floatv16 correction = 0.0f;
+#pragma clang loop unroll_count(8)
                 for (int j = 0; j < width; ++j) {
                     floatv16 state_column;
                     simd_load(state_column, column_state[j]);
@@ -122,6 +138,7 @@ __global__ void wkv7_forward_simd_8heads(const float* input, const float* initia
                 floatv16 values;
                 simd_load(values, v + row);
                 floatv16 y = 0.0f;
+#pragma clang loop unroll_count(8)
                 for (int j = 0; j < width; ++j) {
                     floatv16 state_column;
                     simd_load(state_column, column_state[j]);
@@ -136,9 +153,12 @@ __global__ void wkv7_forward_simd_8heads(const float* input, const float* initia
                 }
                 simd_store(y, result[t]);
             }
+            if (has_next)
+                memcpy_wait();
             memcpy_stride(output + index * width + row, result,
                           count * sizeof(result[0]), sizeof(result[0]),
                           {(heads * width - rows) * sizeof(float), 0});
+            buffer = 1 - buffer;
         }
 
         for (int j = 0; j < width; ++j)
@@ -548,6 +568,7 @@ __global__ void time_mix_output_tiled_fp16(const _Float16* wkv, const _Float16* 
             // Match the scalar reduction order from the single-head kernel.
             float mean = 0.0f;
             float bonus = 0.0f;
+#pragma clang loop unroll_count(16)
             for (int j = 0; j < width; ++j) {
                 mean += static_cast<float>(y[j]);
                 const volatile _Float16 product = static_cast<_Float16>(static_cast<float>(r_local[j]) * k_local[j]);
@@ -556,6 +577,7 @@ __global__ void time_mix_output_tiled_fp16(const _Float16* wkv, const _Float16* 
             }
             mean *= 1.0f / width;
             float sum_squares = 0.0f;
+#pragma clang loop unroll_count(16)
             for (int j = 0; j < width; ++j) {
                 const float centered = static_cast<float>(y[j]) - mean;
                 sum_squares += centered * centered;
