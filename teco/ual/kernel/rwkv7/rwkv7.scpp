@@ -515,6 +515,78 @@ __global__ void time_mix_output_fp16(const _Float16* wkv, const _Float16* r,
     }
 }
 
+__global__ void time_mix_output_tiled_fp16(const _Float16* wkv, const _Float16* r,
+                                       const _Float16* k, const _Float16* v,
+                                       const _Float16* rk, const _Float16* gain,
+                                       const _Float16* weight, const _Float16* bias,
+                                       _Float16* output, float eps, int heads) {
+    // Amortize DMA over consecutive token/head pairs.
+    constexpr int tile = 8;
+    alignas(64) _Float16 data[8][tile][width];
+    alignas(64) _Float16 result[tile][width];
+    for (int first = threadIdx * tile; first < heads; first += threadDim * tile) {
+        const int base = first * width;
+        memcpy(data[0], wkv + base, sizeof(data[0]));
+        memcpy(data[1], r + base, sizeof(data[1]));
+        memcpy(data[2], k + base, sizeof(data[2]));
+        memcpy(data[3], v + base, sizeof(data[3]));
+        memcpy(data[4], rk + base, sizeof(data[4]));
+        memcpy(data[5], gain + base, sizeof(data[5]));
+        memcpy(data[6], weight + base, sizeof(data[6]));
+        memcpy(data[7], bias + base, sizeof(data[7]));
+        for (int h = 0; h < tile; ++h) {
+            const _Float16* y = data[0][h];
+            const _Float16* r_local = data[1][h];
+            const _Float16* k_local = data[2][h];
+            const _Float16* val = data[3][h];
+            const _Float16* rk_local = data[4][h];
+            const _Float16* g = data[5][h];
+            const _Float16* scale = data[6][h];
+            const _Float16* offset = data[7][h];
+            _Float16* out = result[h];
+            constexpr int lanes = 16;
+            // Match the scalar reduction order from the single-head kernel.
+            float mean = 0.0f;
+            float bonus = 0.0f;
+            for (int j = 0; j < width; ++j) {
+                mean += static_cast<float>(y[j]);
+                const volatile _Float16 product = static_cast<_Float16>(static_cast<float>(r_local[j]) * k_local[j]);
+                const volatile _Float16 weighted = static_cast<_Float16>(static_cast<float>(product) * rk_local[j]);
+                bonus += static_cast<float>(weighted);
+            }
+            mean *= 1.0f / width;
+            float sum_squares = 0.0f;
+            for (int j = 0; j < width; ++j) {
+                const float centered = static_cast<float>(y[j]) - mean;
+                sum_squares += centered * centered;
+            }
+            const float inv_std = 1.0f / sqrtf(sum_squares / width + eps);
+            const volatile _Float16 bonus_half = static_cast<_Float16>(bonus);
+            const floatv16 mean_vec = mean, inv_vec = inv_std, bonus_vec = static_cast<float>(bonus_half);
+            for (int j = 0; j < width; j += lanes) {
+                float16v16 yy, gg, ss, bb, vv;
+                simd_load(yy, y + j);
+                simd_load(gg, g + j);
+                simd_load(ss, scale + j);
+                simd_load(bb, offset + j);
+                simd_load(vv, val + j);
+                const floatv16 normal = (__builtin_convertvector(yy, floatv16) - mean_vec) * inv_vec;
+                // Preserve FP16 rounding before the bonus and gate.
+                const volatile float16v16 scaled = __builtin_convertvector(
+                    normal * __builtin_convertvector(ss, floatv16) + __builtin_convertvector(bb, floatv16), float16v16);
+                const volatile float16v16 correction = __builtin_convertvector(
+                    bonus_vec * __builtin_convertvector(vv, floatv16), float16v16);
+                const volatile float16v16 combined = __builtin_convertvector(
+                    __builtin_convertvector(scaled, floatv16) + __builtin_convertvector(correction, floatv16), float16v16);
+                const float16v16 output_vec = __builtin_convertvector(
+                    __builtin_convertvector(combined, floatv16) * __builtin_convertvector(gg, floatv16), float16v16);
+                simd_store(output_vec, out + j);
+            }
+        }
+        memcpy(output + base, result, sizeof(result));
+    }
+}
+
 extern "C" int tecoops_launch_rwkv7_time_mix_output(const void* raw_wkv, const void* raw_r, const void* raw_k, const void* raw_v, const void* raw_rk, const void* raw_gain, const void* raw_weight, const void* raw_bias, void* raw_output, float eps, int heads, sdaaStream_t stream) {
     auto wkv = static_cast<const _Float16*>(raw_wkv);
     auto r = static_cast<const _Float16*>(raw_r);
@@ -525,7 +597,10 @@ extern "C" int tecoops_launch_rwkv7_time_mix_output(const void* raw_wkv, const v
     auto weight = static_cast<const _Float16*>(raw_weight);
     auto bias = static_cast<const _Float16*>(raw_bias);
     auto output = static_cast<_Float16*>(raw_output);
-    time_mix_output_fp16<<<1, stream>>>(wkv, r, k, v, rk, gain, weight, bias, output, eps, heads);
+    if (heads >= 256 && heads % 8 == 0)
+        time_mix_output_tiled_fp16<<<1, stream>>>(wkv, r, k, v, rk, gain, weight, bias, output, eps, heads);
+    else
+        time_mix_output_fp16<<<1, stream>>>(wkv, r, k, v, rk, gain, weight, bias, output, eps, heads);
     return sdaaGetLastError();
 }
 

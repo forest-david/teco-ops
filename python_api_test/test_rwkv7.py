@@ -142,6 +142,26 @@ def test_rwkv7_time_mix_output():
     torch.testing.assert_close(out.cpu(), expected, rtol=2e-3, atol=FP16_MIN_NORMAL)
 
 
+@pytest.mark.parametrize("heads", [256, 264])
+def test_rwkv7_prefill_time_mix_matches_small_calls(heads):
+    rng = torch.Generator().manual_seed(35)
+    inputs = tuple(
+        (torch.randn((heads, 64), generator=rng) * 0.25).half().to("sdaa:0")
+        for _ in range(8)
+    )
+    output = torch.empty_like(inputs[0])
+    reference = torch.empty_like(output)
+    eps = 0.00064
+    tecoops.rwkv7_time_mix_output(*inputs, output, eps, heads)
+    for start in range(0, heads, 128):
+        stop = min(start + 128, heads)
+        tecoops.rwkv7_time_mix_output(
+            *(tensor[start:stop] for tensor in inputs),
+            reference[start:stop], eps, stop - start,
+        )
+    assert torch.equal(output.cpu().view(torch.int16), reference.cpu().view(torch.int16))
+
+
 def test_rwkv7_ffn_pointwise():
     channels = 2048
     rng = torch.Generator().manual_seed(34)
