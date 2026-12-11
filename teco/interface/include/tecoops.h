@@ -112,6 +112,11 @@ tecoopsStatus_t tecoopsRwkv7PrefillMix(
     tecoopsHandle_t handle, const void* current, const void* previous,
     const void* weights, void* dest, int steps, int channels);
 
+// Single Channel Mix branch. Weights and previous are [C], current and dest are [T, C].
+tecoopsStatus_t tecoopsRwkv7PrefillChannelMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels);
+
 tecoopsStatus_t tecoopsRwkv7AdjustKv(
     tecoopsHandle_t handle, const void*k, const void*v, const void*a, const void*ka, const void*first, const void*gate, void*out_k, void*out_v, int channels);
 

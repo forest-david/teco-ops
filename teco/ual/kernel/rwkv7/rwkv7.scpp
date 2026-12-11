@@ -326,6 +326,7 @@ extern "C" int tecoops_launch_rwkv7_mix(const void* raw_current, const void* raw
     return sdaaGetLastError();
 }
 
+template <int branches>
 __global__ void prefill_mix_fp16(const _Float16* current,
                                  const _Float16* previous,
                                  const _Float16* weights, _Float16* dest,
@@ -337,11 +338,11 @@ __global__ void prefill_mix_fp16(const _Float16* current,
     constexpr int tile_size = max_channels * tile_steps;
 
     alignas(64) _Float16 current_tile[max_channels + tile_size];
-    alignas(64) _Float16 delta[tile_size], output[tile_size];
-    alignas(64) _Float16 coeff[inputs * max_channels];
+    alignas(64) _Float16 delta[branches == 1 ? 1 : tile_size], output[tile_size];
+    alignas(64) _Float16 coeff[branches * max_channels];
     if (threadIdx * tile_steps >= steps)
         return;
-    memcpy(coeff, weights, inputs * channels * sizeof(_Float16));
+    memcpy(coeff, weights, branches * channels * sizeof(_Float16));
     for (int begin = threadIdx * tile_steps; begin < steps; begin += threadDim * tile_steps) {
         const int rows = steps - begin < tile_steps ? steps - begin : tile_steps;
         const int elements = rows * channels;
@@ -353,19 +354,28 @@ __global__ void prefill_mix_fp16(const _Float16* current,
                    (elements + channels) * sizeof(_Float16));
         }
 
-        for (int i = 0; i < elements; i += lanes) {
-            float16v16 now, old;
-            simd_load(now, current_tile + channels + i);
-            simd_load(old, current_tile + i);
-            const float16v16 difference = old - now;
-            simd_store(difference, delta + i);
+        if constexpr (branches > 1) {
+            for (int i = 0; i < elements; i += lanes) {
+                float16v16 now, old;
+                simd_load(now, current_tile + channels + i);
+                simd_load(old, current_tile + i);
+                const float16v16 difference = old - now;
+                simd_store(difference, delta + i);
+            }
         }
-        for (int branch = 0; branch < inputs; ++branch) {
+        for (int branch = 0; branch < branches; ++branch) {
             for (int row = 0; row < elements; row += channels) {
                 for (int c = 0; c < channels; c += lanes) {
                     float16v16 now, difference, weight;
                     simd_load(now, current_tile + channels + row + c);
-                    simd_load(difference, delta + row + c);
+                    if constexpr (branches == 1) {
+                        float16v16 old;
+                        simd_load(old, current_tile + row + c);
+                        const volatile float16v16 rounded = old - now;
+                        difference = rounded;
+                    } else {
+                        simd_load(difference, delta + row + c);
+                    }
                     simd_load(weight, coeff + branch * channels + c);
                     // Keep the same FP16 rounding boundary as two PyTorch operations.
                     const volatile float16v16 product = weight * difference;
@@ -379,15 +389,17 @@ __global__ void prefill_mix_fp16(const _Float16* current,
     }
 }
 
-extern "C" int tecoops_launch_rwkv7_prefill_mix(const void* current,
-                                               const void* previous,
-                                               const void* weights, void* dest,
-                                               int steps, int channels,
-                                               sdaaStream_t stream) {
-    prefill_mix_fp16<<<1, stream>>>(static_cast<const _Float16*>(current),
-                                   static_cast<const _Float16*>(previous),
-                                   static_cast<const _Float16*>(weights),
-                                   static_cast<_Float16*>(dest), steps, channels);
+extern "C" int tecoops_launch_rwkv7_prefill_mix(
+    const void* current, const void* previous, const void* weights, void* dest,
+    int steps, int channels, int branches, sdaaStream_t stream) {
+    const auto* x = static_cast<const _Float16*>(current);
+    const auto* prev = static_cast<const _Float16*>(previous);
+    const auto* coeff = static_cast<const _Float16*>(weights);
+    auto* output = static_cast<_Float16*>(dest);
+    if (branches == 1)
+        prefill_mix_fp16<1><<<1, stream>>>(x, prev, coeff, output, steps, channels);
+    else
+        prefill_mix_fp16<6><<<1, stream>>>(x, prev, coeff, output, steps, channels);
     return sdaaGetLastError();
 }
 

@@ -111,16 +111,16 @@ tecoopsStatus_t tecoopsRwkv7DecodeMix(
 
 extern "C" int tecoops_launch_rwkv7_prefill_mix(
     const void* current, const void* previous, const void* weights, void* dest,
-    int steps, int channels, sdaaStream_t stream);
-tecoopsStatus_t tecoopsRwkv7PrefillMix(
+    int steps, int channels, int branches, sdaaStream_t stream);
+static tecoopsStatus_t rwkv7_prefill_mix(
     tecoopsHandle_t handle, const void* current, const void* previous,
-    const void* weights, void* dest, int steps, int channels) {
+    const void* weights, void* dest, int steps, int channels, int branches) {
   if (!handle) {
     return TECOOPS_STATUS_NOT_INITIALIZED;
   }
   if (!current || !previous || !weights || !dest || channels <= 0 ||
       channels > 4096 || channels % 64 != 0 || steps <= 0 ||
-      steps > INT_MAX / 6 / channels) {
+      steps > INT_MAX / branches / channels) {
     return TECOOPS_STATUS_BAD_PARAM;
   }
   sdaaStream_t stream;
@@ -129,9 +129,23 @@ tecoopsStatus_t tecoopsRwkv7PrefillMix(
     return status;
   }
   return tecoops_launch_rwkv7_prefill_mix(current, previous, weights, dest,
-                                           steps, channels, stream) == sdaaSuccess
+                                           steps, channels, branches, stream) == sdaaSuccess
              ? TECOOPS_STATUS_SUCCESS
              : TECOOPS_STATUS_INTERNAL_ERROR;
+}
+
+tecoopsStatus_t tecoopsRwkv7PrefillMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels) {
+  return rwkv7_prefill_mix(handle, current, previous, weights, dest, steps,
+                          channels, 6);
+}
+
+tecoopsStatus_t tecoopsRwkv7PrefillChannelMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels) {
+  return rwkv7_prefill_mix(handle, current, previous, weights, dest, steps,
+                          channels, 1);
 }
 
 extern "C" int tecoops_launch_rwkv7_adjust_kv(const void* k, const void* v,

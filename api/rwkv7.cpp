@@ -178,6 +178,31 @@ void rwkv7_prefill_mix(const at::Tensor& current,
       static_cast<int>(steps), static_cast<int>(channels)));
 }
 
+void rwkv7_prefill_channel_mix(const at::Tensor& current,
+                               const at::Tensor& previous,
+                               const at::Tensor& weights,
+                               const at::Tensor& dest) {
+  TORCH_CHECK(current.dim() == 2, "RWKV7 Channel Mix expects current [T, C]");
+  const auto steps = current.size(0);
+  const auto channels = current.size(1);
+  TORCH_CHECK(channels > 0 && channels <= 4096 && channels % 64 == 0,
+              "Invalid RWKV7 Channel Mix channels");
+  TORCH_CHECK(steps > 0 && steps <= INT_MAX / channels,
+              "Invalid RWKV7 Channel Mix steps");
+  TORCH_CHECK(previous.dim() == 1 && weights.dim() == 1 &&
+                  dest.sizes() == current.sizes(),
+              "RWKV7 Channel Mix expects previous and weights [C], dest [T, C]");
+  check_tensor(current, current, at::kHalf, steps * channels, "current");
+  check_tensor(previous, current, at::kHalf, channels, "previous");
+  check_tensor(weights, current, at::kHalf, channels, "weights");
+  check_tensor(dest, current, at::kHalf, steps * channels, "dest");
+  const c10::DeviceGuard guard(current.device());
+  check_status(tecoopsRwkv7PrefillChannelMix(
+      current_handle(), current.const_data_ptr(), previous.const_data_ptr(),
+      weights.const_data_ptr(), dest.mutable_data_ptr(),
+      static_cast<int>(steps), static_cast<int>(channels)));
+}
+
 void rwkv7_adjust_kv(const at::Tensor& k,
                      const at::Tensor& v,
                      const at::Tensor& a,
@@ -367,6 +392,10 @@ TORCH_LIBRARY_FRAGMENT(tecoops, ops) {
       "rwkv7_prefill_mix(Tensor current, Tensor previous, Tensor weights, "
       "Tensor(d!) dest) -> ()");
   ops.impl("rwkv7_prefill_mix", c10::DispatchKey::PrivateUse1, &rwkv7_prefill_mix);
+  ops.def("rwkv7_prefill_channel_mix(Tensor current, Tensor previous, "
+          "Tensor weights, Tensor(d!) dest) -> ()");
+  ops.impl("rwkv7_prefill_channel_mix", c10::DispatchKey::PrivateUse1,
+           &rwkv7_prefill_channel_mix);
   ops.def(
       "rwkv7_adjust_kv(Tensor k, Tensor v, Tensor a, Tensor ka, Tensor first, "
       "Tensor gate, Tensor(g!) out_k, Tensor(h!) out_v, int channels) -> ()");

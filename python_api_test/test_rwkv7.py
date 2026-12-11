@@ -190,3 +190,20 @@ def test_rwkv7_gate_outputs():
     tecoops.rwkv7_gate_outputs(*args_dev, *outputs, channels)
     for actual, ref in zip(outputs, expected):
         torch.testing.assert_close(actual.cpu(), ref, rtol=1e-3, atol=1e-5)
+
+
+def test_rwkv7_prefill_channel_mix_preserves_fp16_rounding():
+    steps, channels = 129, 4096
+    rng = torch.Generator().manual_seed(143)
+    device = "sdaa:0"
+    coeff = (torch.randn(channels, generator=rng) * 0.3).half().to(device)
+    for scale in (1.0, 0.0001):
+        x = (torch.randn((steps, channels), generator=rng) * scale).half().to(device)
+        previous = (torch.randn(channels, generator=rng) * scale).half().to(device)
+        previous_before = previous.cpu()
+        delta = torch.cat((previous[None], x[:-1])) - x
+        expected = x + coeff * delta
+        out = torch.empty_like(x)
+        tecoops.rwkv7_prefill_channel_mix(x, previous, coeff, out)
+        assert torch.equal(out.cpu().view(torch.int16), expected.cpu().view(torch.int16))
+        assert torch.equal(previous.cpu().view(torch.int16), previous_before.view(torch.int16))
